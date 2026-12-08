@@ -1,0 +1,161 @@
+name: Обновить счётчик Ozon
+
+on:
+  schedule:
+    - cron: "17 * * 10,11,12 *"
+      timezone: Asia/Novosibirsk
+    - cron: "17 * 1-3 1 *"
+      timezone: Asia/Novosibirsk
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ozon-sales-progress
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'DoctorZ2501/mechanical-mimic-pari-media' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Проверить сроки пари
+        id: window
+        shell: bash
+        run: |
+          now=$(date -u +%s)
+          start=$(date -d '2026-10-25T00:00:00+07:00' +%s)
+          stop=$(date -d '2027-01-04T00:00:00+07:00' +%s)
+          if (( now < start || now >= stop )); then
+            echo 'Сверка за пределами срока пари и трёх дней после него.'
+            exit 0
+          fi
+          echo 'active=true' >> "$GITHUB_OUTPUT"
+
+      - name: Загрузить код из main
+        if: steps.window.outputs.active == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Подготовить Node.js
+        if: steps.window.outputs.active == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Получить итог продаж из Ozon
+        if: steps.window.outputs.active == 'true'
+        id: calculate
+        shell: bash
+        env:
+          OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
+          OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+        run: |
+          if [[ -z "$OZON_CLIENT_ID" || -z "$OZON_API_KEY" ]]; then
+            echo 'Добавьте OZON_CLIENT_ID и OZON_API_KEY в секреты репозитория.'
+            exit 1
+          fi
+          work=$(mktemp -d "$RUNNER_TEMP/ozon-progress-XXXXXXXX")
+          export OZON_PROGRESS_FILE="$work/progress.json"
+          node sync/update-progress.mjs
+          if [[ -f "$OZON_PROGRESS_FILE" ]]; then
+            printf 'file=%s\n' "$OZON_PROGRESS_FILE" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Опубликовать только progress.json
+        if: steps.calculate.outputs.file != ''
+        shell: bash
+        env:
+          PROGRESS_FILE: ${{ steps.calculate.outputs.file }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFile } from 'node:fs/promises';
+
+          function progress(text) {
+            const value = JSON.parse(text);
+            if (!value || Object.keys(value).sort().join(',') !== 'sold,target,updatedAt' ||
+                !Number.isSafeInteger(value.sold) || value.sold < 0 || value.target !== 1300 ||
+                typeof value.updatedAt !== 'string') {
+              throw new Error('Поля счётчика не прошли проверку.');
+            }
+            const checkedAt = new Date(value.updatedAt);
+            if (!Number.isFinite(checkedAt.getTime()) || checkedAt.toISOString() !== value.updatedAt) {
+              throw new Error('Некорректное время сверки.');
+            }
+            return { sold: value.sold, target: value.target, updatedAt: value.updatedAt };
+          }
+
+          const fileUrl = 'https://api.github.com/repos/DoctorZ2501/mechanical-mimic-pari-media/contents/progress.json';
+          async function request(url, options = {}) {
+            try {
+              return await fetch(url, {
+                ...options,
+                headers: {
+                  Accept: 'application/vnd.github+json',
+                  Authorization: 'Bearer ' + process.env.GITHUB_TOKEN,
+                  'Content-Type': 'application/json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                },
+                redirect: 'error',
+                signal: AbortSignal.timeout(20000),
+              });
+            } catch {
+              throw new Error('GitHub API недоступен. Сверка повторится по расписанию.');
+            }
+          }
+
+          async function publish() {
+            const candidate = progress(await readFile(process.env.PROGRESS_FILE, 'utf8'));
+            if (Date.parse(candidate.updatedAt) > Date.now()) {
+              throw new Error('Время сверки оказалось в будущем.');
+            }
+            const response = await request(fileUrl + '?ref=main');
+            if (!response.ok) throw new Error('Не удалось прочитать счётчик. HTTP ' + response.status);
+            const file = await response.json();
+            if (file.type !== 'file' || file.path !== 'progress.json' || file.encoding !== 'base64' ||
+                typeof file.content !== 'string' || typeof file.sha !== 'string' ||
+                !/^[a-f0-9]{40}$/.test(file.sha)) {
+              throw new Error('GitHub вернул неожиданные сведения о файле счётчика.');
+            }
+            const published = progress(Buffer.from(file.content, 'base64').toString('utf8'));
+            if (candidate.sold === published.sold) {
+              console.log('Число продаж не изменилось.');
+              return;
+            }
+            if (Date.parse(candidate.updatedAt) <= Date.parse(published.updatedAt)) {
+              throw new Error('На сайте уже есть более свежая сверка.');
+            }
+            const result = await request(fileUrl, {
+              method: 'PUT',
+              body: JSON.stringify({
+                message: 'Обновить счётчик продаж Ozon',
+                branch: 'main',
+                sha: file.sha,
+                content: Buffer.from(JSON.stringify(candidate) + '\n').toString('base64'),
+              }),
+            });
+            if (result.status === 409 || result.status === 422) {
+              throw new Error('Счётчик изменился во время записи. Следующая сверка повторит попытку.');
+            }
+            if (!result.ok) throw new Error('Не удалось обновить счётчик. HTTP ' + result.status);
+            console.log('Опубликовано: ' + candidate.sold + ' из ' + candidate.target);
+          }
+
+          try {
+            await publish();
+          } catch (error) {
+            if (error instanceof SyntaxError) {
+              console.error('Получены некорректные данные счётчика.');
+            } else {
+              console.error(error.message);
+            }
+            process.exitCode = 1;
+          }
+          JS
