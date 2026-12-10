@@ -72,6 +72,34 @@ export function readTable(text) {
   });
 }
 
+export async function downloadOrderReport(address, request) {
+  let previous;
+  const signal = AbortSignal.timeout(30_000);
+  for (let hop = 0; hop <= 4; hop++) {
+    let url;
+    try { url = new URL(address, previous); } catch { throw new Error('Invalid Ozon report address'); }
+    const host = url.hostname;
+    requireData(url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+      /(^|\.)ozone?\.ru$/.test(host), 'unexpected report host ' + host);
+    let response;
+    try {
+      // This is a separate GET. Never send seller credentials, even when following redirects.
+      response = await request(url, {redirect:'manual',signal});
+    } catch { throw new Error('Could not reach Ozon report host ' + host); }
+    if ([301,302,303,307,308].includes(response.status)) {
+      address = response.headers.get('location');
+      await response.body?.cancel().catch(() => {});
+      requireData(address && hop < 4, 'incomplete report redirect on ' + host);
+      previous = url;
+      continue;
+    }
+    requireData(response.ok, 'report download returned HTTP ' + response.status + ' on ' + host);
+    try { return new TextDecoder('utf-8', {fatal:true}).decode(await response.arrayBuffer()); }
+    catch { throw new Error('Could not read the complete order report from ' + host); }
+  }
+}
+
+
 async function postingReport(schema, start, end, api, request) {
   const created = await api('/v1/report/postings/create', {language:'RU', filter:{
     processed_at_from:start, processed_at_to:end, delivery_schema:[schema], sku:OZON_BET_SKUS.map(Number),
@@ -83,14 +111,7 @@ async function postingReport(schema, start, end, api, request) {
     requireData(result?.code === created.result.code, 'unexpected report identifier');
     if (['waiting','processing'].includes(result.status)) continue;
     requireData(result.status === 'success' && typeof result.file === 'string' && result.file, 'incomplete ' + schema + ' report');
-    let url; try { url = new URL(result.file); } catch { throw new Error('Invalid Ozon report address'); }
-    requireData(url.protocol === 'https:' && url.hostname === 'ir.ozone.ru' && !url.username && !url.password && !url.port, 'unexpected report host');
-    let content;
-    try {
-      const file = await request(url, {redirect:'error',signal:AbortSignal.timeout(30_000)});
-      requireData(file.ok, 'report download failed');
-      content = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
-    } catch { throw new Error('Could not download or read the complete Ozon order report'); }
+    const content = await downloadOrderReport(result.file, request);
     return readTable(content);
   }
   throw new Error('Ozon order report is still being prepared; retry the check.');
@@ -162,4 +183,5 @@ export async function countActiveOrderedUnits({asOf=new Date(), env=process.env,
   onSummary?.(summary);
   return summary.total;
 }
+
 
