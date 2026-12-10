@@ -49,6 +49,25 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - name: Проверить доступ для учёта отмен
+        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == 'true'
+        env:
+          OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
+          OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          const r = await fetch('https://api-seller.ozon.ru/v1/roles', {method:'POST', headers:{'Client-Id':process.env.OZON_CLIENT_ID,'Api-Key':process.env.OZON_API_KEY,'Content-Type':'application/json'},body:'{}'});
+          console.log('Роли Ozon, HTTP', r.status);
+          if (r.ok) {
+            const data = await r.json();
+            const roles = data.roles ?? data.result?.roles;
+            if (Array.isArray(roles)) {
+              const methods = roles.flatMap(role => role.methods ?? []);
+              for (const name of ['/v1/returns/list','/v1/report/postings/create','/v2/report/returns/create']) console.log(name, methods.includes(name));
+            }
+          }
+          JS
+
       - name: Получить итог продаж из Ozon
         if: steps.window.outputs.active == 'true'
         id: calculate
