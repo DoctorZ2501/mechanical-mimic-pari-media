@@ -1,4 +1,5 @@
 import { OZON_BET_SKUS } from './ozon.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const API = 'https://api-seller.ozon.ru';
 const START = Date.parse('2026-10-25T00:00:00+07:00');
@@ -18,23 +19,78 @@ function requireData(ok, reason) {
 function positive(value) {
   return /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
 }
-function makeClient(env, request) {
-  requireData(env.OZON_CLIENT_ID?.trim() && env.OZON_API_KEY?.trim(), 'missing Seller API credentials');
-  return async (path, body) => {
-    let response;
-    try {
-      response = await request(API + path, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(25_000),
-        headers: { 'Client-Id': env.OZON_CLIENT_ID, 'Api-Key': env.OZON_API_KEY, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-    } catch { throw new Error('Could not reach the Ozon Seller API at ' + path); }
+const rateBackoffMs = [5_000, 15_000, 45_000];
+function retryAfterMs(value) {
+  if (!value) return null;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
+}
+
+async function postingPermissions(request, headers, timeLeft) {
+  const unavailable = ' Posting list permissions could not be checked.';
+  if (timeLeft <= 0) return unavailable;
+  try {
+    const response = await request(API + '/v1/roles', {method:'POST', headers, body:'{}',
+      redirect:'error', signal:AbortSignal.timeout(Math.min(6000, timeLeft))});
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      throw new Error('Ozon ' + path + ' returned HTTP ' + response.status +
-        (response.status === 403 && path === '/v1/returns/list' ? '. The key needs read access to returns.' : '.'));
+      return unavailable;
     }
-    try { return await response.json(); } catch { throw new Error('Unreadable Ozon JSON for ' + path); }
+    const {roles} = await response.json();
+    if (!Array.isArray(roles) || !roles.every(role => Array.isArray(role?.methods) &&
+      role.methods.every(method => typeof method === 'string'))) return unavailable;
+    const methods = new Set(roles.flatMap(role => role.methods));
+    return ' Posting list permissions: FBO=' + methods.has('/v3/posting/fbo/list') +
+      ', FBS=' + methods.has('/v4/posting/fbs/list') + '.';
+  } catch { return unavailable; }
+}
+
+function makeClient(env, request, wait) {
+  requireData(env.OZON_CLIENT_ID?.trim() && env.OZON_API_KEY?.trim(), 'missing Seller API credentials');
+  const headers = { 'Client-Id': env.OZON_CLIENT_ID, 'Api-Key': env.OZON_API_KEY, 'Content-Type': 'application/json' };
+  // Leave time in the ten-minute job for checkout, downloads and publication.
+  const deadline = Date.now() + 8 * 60_000;
+  let rateWaitLeft = 120_000;
+  return async (path, body) => {
+    for (let attempt = 0; ; attempt++) {
+      const timeLeft = deadline - Date.now();
+      requireData(timeLeft > 0, 'order check exceeded its time budget');
+      let response;
+      try {
+        response = await request(API + path, {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(Math.min(25_000, timeLeft)),
+          headers,
+          body: JSON.stringify(body),
+        });
+      } catch { throw new Error('Could not reach the Ozon Seller API at ' + path); }
+      if (response.status === 429) {
+        const retryAfter = retryAfterMs(response.headers.get('retry-after'));
+        const detail = await response.json().catch(() => null);
+        // Classify explicit windows without logging Ozon's free-form response.
+        const quota = [detail?.code, detail?.message, detail?.error?.code, detail?.error?.message].join(' ');
+        const daily = /daily|per[_ -]?day|суточн|за сутки|в сутки/i.test(quota);
+        const hourly = /hourly|per[_ -]?hour|часов(?:ой|ая|ого|ую)\s+(?:лимит|квот)|(?:за|в) час(?:\s|$|[.,])/i.test(quota);
+        const reason = daily ? 'daily quota' : hourly ? 'hourly quota' : 'rate limit';
+        const advice = retryAfter === null ? '' : ', Retry-After ' + Math.ceil(retryAfter / 1000) + ' s';
+        const delay = Math.max(1000, retryAfter ?? rateBackoffMs[attempt] ?? 0);
+        if (attempt >= rateBackoffMs.length || ((daily || hourly) && retryAfter === null) ||
+            delay > rateWaitLeft || delay >= deadline - Date.now()) {
+          const permissions = path === '/v1/report/postings/create'
+            ? await postingPermissions(request, headers, deadline - Date.now()) : '';
+          throw new Error('Ozon ' + path + ' returned HTTP 429 (' + reason + advice + '). The last verified total is retained.' + permissions);
+        }
+        rateWaitLeft -= delay;
+        await wait(delay);
+        continue;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('Ozon ' + path + ' returned HTTP ' + response.status +
+          (response.status === 403 && path === '/v1/returns/list' ? '. The key needs read access to returns.' : '.'));
+      }
+      try { return await response.json(); } catch { throw new Error('Unreadable Ozon JSON for ' + path); }
+    }
   };
 }
 
@@ -100,13 +156,13 @@ export async function downloadOrderReport(address, request) {
 }
 
 
-async function postingReport(schema, start, end, api, request) {
+async function postingReport(schema, start, end, api, request, wait) {
   const created = await api('/v1/report/postings/create', {language:'RU', filter:{
     processed_at_from:start, processed_at_to:end, delivery_schema:[schema], sku:OZON_BET_SKUS.map(Number),
   }});
   requireData(typeof created?.result?.code === 'string' && created.result.code.length, 'no report identifier for ' + schema);
   for (let i=0; i<35; i++) {
-    if (i) await new Promise(resolve => setTimeout(resolve,3000));
+    if (i) await wait(3000);
     const {result} = await api('/v1/report/info', {code:created.result.code});
     requireData(result?.code === created.result.code, 'unexpected report identifier');
     if (['waiting','processing'].includes(result.status)) continue;
@@ -172,12 +228,15 @@ export function classifyOrders(tables, returns) {
   return {ordered:units+excluded, cancelledBefore:excluded, cancelledAfter:afterHandover, total:units-afterHandover};
 }
 
-export async function countActiveOrderedUnits({asOf=new Date(), env=process.env, request=globalThis.fetch, onSummary}={}) {
+export async function countActiveOrderedUnits({asOf=new Date(), env=process.env, request=globalThis.fetch, wait=sleep, onSummary}={}) {
   requireData(asOf instanceof Date && Number.isFinite(asOf.getTime()), 'invalid check date');
   if (asOf.getTime() < START) return 0;
-  const api=makeClient(env,request), returns=[];
+  const api=makeClient(env,request,wait), returns=[];
   const from = new Date(START).toISOString(), to = new Date(Math.min(asOf.getTime(),END-1)).toISOString();
-  const tables = await Promise.all(['fbo','fbs'].map(schema=>postingReport(schema,from,to,api,request)));
+  const tables = [];
+  for (const schema of ['fbo','fbs']) {
+    tables.push(await postingReport(schema,from,to,api,request,wait));
+  }
   for (const offer of OFFERS.values()) returns.push(...await readReturns(offer,api));
   const summary=classifyOrders(tables,returns);
   onSummary?.(summary);
