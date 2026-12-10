@@ -6,7 +6,15 @@ on:
       timezone: Asia/Novosibirsk
     - cron: "7,17,27,37,47,57 * 1-3 1 *"
       timezone: Asia/Novosibirsk
+    - cron: "37 23 4-31 1 *"
+      timezone: Asia/Novosibirsk
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Пробная сверка заказов FBO и FBS без публикации"
+        required: true
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -29,9 +37,9 @@ jobs:
         run: |
           now=$(date -u +%s)
           start=$(date -d '2026-10-25T00:00:00+07:00' +%s)
-          stop=$(date -d '2027-01-04T00:00:00+07:00' +%s)
-          if (( now < start || now >= stop )); then
-            echo 'Сверка за пределами срока пари и трёх дней после него.'
+          stop=$(date -d '2027-02-01T00:00:00+07:00' +%s)
+          if (( now < start )) || { [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]] && (( now >= stop )); }; then
+            echo 'Сверка вне запрошенного периода.'
             exit 0
           fi
           echo 'active=true' >> "$GITHUB_OUTPUT"
@@ -49,46 +57,32 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Проверить доступ для учёта отмен
-        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == 'true'
-        env:
-          OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
-          OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
-        run: |
-          node --input-type=module <<'JS'
-          const r = await fetch('https://api-seller.ozon.ru/v1/roles', {method:'POST', headers:{'Client-Id':process.env.OZON_CLIENT_ID,'Api-Key':process.env.OZON_API_KEY,'Content-Type':'application/json'},body:'{}'});
-          console.log('Роли Ozon, HTTP', r.status);
-          if (r.ok) {
-            const data = await r.json();
-            const roles = data.roles ?? data.result?.roles;
-            if (Array.isArray(roles)) {
-              const methods = roles.flatMap(role => role.methods ?? []);
-              for (const name of ['/v1/returns/list','/v1/report/postings/create','/v2/report/returns/create']) console.log(name, methods.includes(name));
-            }
-          }
-          JS
-
-      - name: Получить итог продаж из Ozon
+      - name: Сверить оформленные заказы FBO и FBS с учётом отмен
         if: steps.window.outputs.active == 'true'
         id: calculate
         shell: bash
         env:
           OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
           OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           if [[ -z "$OZON_CLIENT_ID" || -z "$OZON_API_KEY" ]]; then
             echo 'Добавьте OZON_CLIENT_ID и OZON_API_KEY в секреты репозитория.'
             exit 1
           fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            node sync/update-progress.mjs --dry-run
+            exit 0
+          fi
           work=$(mktemp -d "$RUNNER_TEMP/ozon-progress-XXXXXXXX")
           export OZON_PROGRESS_FILE="$work/progress.json"
-          node sync/update-progress.mjs
+          node sync/update-progress.mjs --publish
           if [[ -f "$OZON_PROGRESS_FILE" ]]; then
             printf 'file=%s\n' "$OZON_PROGRESS_FILE" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Опубликовать только progress.json
-        if: steps.calculate.outputs.file != ''
+        if: steps.calculate.outputs.file != '' && (github.event_name == 'schedule' || inputs.dry_run == false)
         shell: bash
         env:
           PROGRESS_FILE: ${{ steps.calculate.outputs.file }}
@@ -145,7 +139,7 @@ jobs:
             }
             const published = progress(Buffer.from(file.content, 'base64').toString('utf8'));
             if (candidate.sold === published.sold) {
-              console.log('Число продаж не изменилось.');
+              console.log('Число заказанных кейкапов не изменилось.');
               return;
             }
             if (Date.parse(candidate.updatedAt) <= Date.parse(published.updatedAt)) {
@@ -154,7 +148,7 @@ jobs:
             const result = await request(fileUrl, {
               method: 'PUT',
               body: JSON.stringify({
-                message: 'Обновить счётчик продаж Ozon',
+                message: 'Обновить количество заказанных кейкапов Ozon',
                 branch: 'main',
                 sha: file.sha,
                 content: Buffer.from(JSON.stringify(candidate) + '\n').toString('base64'),
