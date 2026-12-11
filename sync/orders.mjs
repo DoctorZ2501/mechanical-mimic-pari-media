@@ -1,10 +1,10 @@
-import { OZON_BET_SKUS } from './ozon.mjs';
+import { OZON_BET_OFFERS_BY_SKU, OZON_BET_SKUS } from './ozon.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const API = 'https://api-seller.ozon.ru';
 const START = Date.parse('2026-10-25T00:00:00+07:00');
 const END = Date.parse('2027-01-01T00:00:00+07:00');
-const OFFERS = new Map(OZON_BET_SKUS.map((sku, index) => [sku, ['Sem1','Sem2','Sem3','Sem4','sem5','sem6'][index]]));
+const OFFERS = new Map(Object.entries(OZON_BET_OFFERS_BY_SKU));
 const refusals = new Set(['Cancellation', 'FullReturn', 'PartialReturn']);
 const active = new Set([
   'ожидает сборки', 'ожидает упаковки', 'ожидает отгрузки', 'готов к отгрузке', 'доставляется',

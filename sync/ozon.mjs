@@ -12,15 +12,18 @@ const novDateFormatter = new Intl.DateTimeFormat('en-CA', {
   day: '2-digit',
 });
 
-// Public Ozon SKUs for the six products in the bet.
-export const OZON_BET_SKUS = Object.freeze([
-  '4784060964',
-  '4784624496',
-  '4784803526',
-  '4784878708',
-  '5762513735',
-  '6260435730',
-]);
+// Keep the report filter and the case-sensitive seller articles in sync.
+export const OZON_BET_OFFERS_BY_SKU = Object.freeze({
+  '4784060964': 'Sem1',
+  '4784624496': 'Sem2',
+  '4784803526': 'Sem3',
+  '4784878708': 'Sem4',
+  '5762513735': 'sem5',
+  '6260435730': 'sem6',
+  '6637772256': 'sem7',
+  '6637770653': 'sem8',
+});
+export const OZON_BET_SKUS = Object.freeze(Object.keys(OZON_BET_OFFERS_BY_SKU));
 const betSkus = new Set(OZON_BET_SKUS);
 
 export function getOzonReportRange(asOf = new Date()) {
