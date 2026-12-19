@@ -73,7 +73,7 @@ function makeClient(env, request, wait) {
         const hourly = /hourly|per[_ -]?hour|часов(?:ой|ая|ого|ую)\s+(?:лимит|квот)|(?:за|в) час(?:\s|$|[.,])/i.test(quota);
         const reason = daily ? 'daily quota' : hourly ? 'hourly quota' : 'rate limit';
         const advice = retryAfter === null ? '' : ', Retry-After ' + Math.ceil(retryAfter / 1000) + ' s';
-        const delay = Math.max(1000, retryAfter ?? rateBackoffMs[attempt] ?? 0);
+        const delay = Math.max(rateBackoffMs[attempt] ?? 0, retryAfter ?? 0);
         if (attempt >= rateBackoffMs.length || ((daily || hourly) && retryAfter === null) ||
             delay > rateWaitLeft || delay >= deadline - Date.now()) {
           const permissions = path === '/v1/report/postings/create'
@@ -161,8 +161,9 @@ async function postingReport(schema, start, end, api, request, wait) {
     processed_at_from:start, processed_at_to:end, delivery_schema:[schema], sku:OZON_BET_SKUS.map(Number),
   }});
   requireData(typeof created?.result?.code === 'string' && created.result.code.length, 'no report identifier for ' + schema);
-  for (let i=0; i<35; i++) {
-    if (i) await wait(3000);
+  // Keep the same 35 status requests, but allow 390 s of waiting within the shared 8 min budget.
+  for (let i = 0; i < 35; i++) {
+    if (i) await wait(Math.min(i * 3000, 12000));
     const {result} = await api('/v1/report/info', {code:created.result.code});
     requireData(result?.code === created.result.code, 'unexpected report identifier');
     if (['waiting','processing'].includes(result.status)) continue;
@@ -170,7 +171,7 @@ async function postingReport(schema, start, end, api, request, wait) {
     const content = await downloadOrderReport(result.file, request);
     return readTable(content);
   }
-  throw new Error('Ozon order report is still being prepared; retry the check.');
+  throw new Error('Ozon ' + schema.toUpperCase() + ' order report is still being prepared after 35 checks.');
 }
 
 async function readReturns(offer, api) {
