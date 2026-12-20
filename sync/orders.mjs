@@ -20,6 +20,7 @@ function positive(value) {
   return /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
 }
 const rateBackoffMs = [5_000, 15_000, 45_000];
+const transientStatuses = new Set([408, 500, 502, 503, 504]);
 function retryAfterMs(value) {
   if (!value) return null;
   if (/^\d+$/.test(value)) return Number(value) * 1000;
@@ -46,13 +47,13 @@ async function postingPermissions(request, headers, timeLeft) {
   } catch { return unavailable; }
 }
 
-function makeClient(env, request, wait) {
+function makeClient(env, request, wait, deadline) {
   requireData(env.OZON_CLIENT_ID?.trim() && env.OZON_API_KEY?.trim(), 'missing Seller API credentials');
   const headers = { 'Client-Id': env.OZON_CLIENT_ID, 'Api-Key': env.OZON_API_KEY, 'Content-Type': 'application/json' };
-  // Leave time in the ten-minute job for checkout, downloads and publication.
-  const deadline = Date.now() + 8 * 60_000;
   let rateWaitLeft = 120_000;
   return async (path, body) => {
+    // Both are read-only POSTs. A lost response to /create may already have queued a report.
+    const readOnly = path === '/v1/report/info' || path === '/v1/returns/list';
     for (let attempt = 0; ; attempt++) {
       const timeLeft = deadline - Date.now();
       requireData(timeLeft > 0, 'order check exceeded its time budget');
@@ -63,7 +64,21 @@ function makeClient(env, request, wait) {
           headers,
           body: JSON.stringify(body),
         });
-      } catch { throw new Error('Could not reach the Ozon Seller API at ' + path); }
+      } catch {
+        if (!readOnly) throw new Error('Could not reach the Ozon Seller API at ' + path);
+      }
+      if (readOnly && (!response || transientStatuses.has(response.status))) {
+        const delay = Math.max(rateBackoffMs[attempt] ?? 0, retryAfterMs(response?.headers.get('retry-after')) ?? 0);
+        await response?.body?.cancel().catch(() => {});
+        if (attempt >= rateBackoffMs.length || delay > 120_000 || delay >= deadline - Date.now()) {
+          throw new Error(response ? 'Ozon ' + path + ' returned HTTP ' + response.status :
+            'Could not reach the Ozon Seller API at ' + path);
+        }
+        console.warn('Ozon ' + path + ': ' + (response ? 'HTTP ' + response.status : 'network timeout or interruption') +
+          '. Retrying the same read in ' + Math.ceil(delay/1000) + ' s.');
+        await wait(delay);
+        continue;
+      }
       if (response.status === 429) {
         const retryAfter = retryAfterMs(response.headers.get('retry-after'));
         const detail = await response.json().catch(() => null);
@@ -156,22 +171,31 @@ export async function downloadOrderReport(address, request) {
 }
 
 
-async function postingReport(schema, start, end, api, request, wait) {
+async function postingReport(schema, start, end, api, request, wait, deadline, canReplace = true) {
   const created = await api('/v1/report/postings/create', {language:'RU', filter:{
     processed_at_from:start, processed_at_to:end, delivery_schema:[schema], sku:OZON_BET_SKUS.map(Number),
   }});
   requireData(typeof created?.result?.code === 'string' && created.result.code.length, 'no report identifier for ' + schema);
-  // Keep the same 35 status requests, but allow 390 s of waiting within the shared 8 min budget.
-  for (let i = 0; i < 35; i++) {
-    if (i) await wait(Math.min(i * 3000, 12000));
+  // After the ordinary 35 checks poll the same pending report less often, without recreating it.
+  for (let i = 0; i < 42; i++) {
+    const delay = i < 35 ? Math.min(i * 3000, 12000) : 20_000;
+    requireData(Date.now() + delay < deadline, 'order check exceeded its time budget');
+    if (delay) await wait(delay);
     const {result} = await api('/v1/report/info', {code:created.result.code});
     requireData(result?.code === created.result.code, 'unexpected report identifier');
     if (['waiting','processing'].includes(result.status)) continue;
+    if (['failed','error'].includes(result.status) && canReplace && Date.now() + 60_000 < deadline) {
+      // Only a confirmed failure can be replaced. Keep the other schema and exact date filters.
+      console.warn('Ozon ' + schema.toUpperCase() + ' report failed. Requesting one replacement in 30 s.');
+      await wait(30_000);
+      return postingReport(schema, start, end, api, request, wait, deadline, false);
+    }
+    if (result.status === 'success' && !result.file && i < 41) continue;
     requireData(result.status === 'success' && typeof result.file === 'string' && result.file, 'incomplete ' + schema + ' report');
     const content = await downloadOrderReport(result.file, request);
     return readTable(content);
   }
-  throw new Error('Ozon ' + schema.toUpperCase() + ' order report is still being prepared after 35 checks.');
+  throw new Error('Ozon ' + schema.toUpperCase() + ' order report is still being prepared after 42 checks.');
 }
 
 async function readReturns(offer, api) {
@@ -232,11 +256,13 @@ export function classifyOrders(tables, returns) {
 export async function countActiveOrderedUnits({asOf=new Date(), env=process.env, request=globalThis.fetch, wait=sleep, onSummary}={}) {
   requireData(asOf instanceof Date && Number.isFinite(asOf.getTime()), 'invalid check date');
   if (asOf.getTime() < START) return 0;
-  const api=makeClient(env,request,wait), returns=[];
+  // Two sequential reports share the time budget. The workflow serializes runs and allows 18 minutes.
+  const deadline = Date.now() + 15 * 60_000;
+  const api=makeClient(env,request,wait,deadline), returns=[];
   const from = new Date(START).toISOString(), to = new Date(Math.min(asOf.getTime(),END-1)).toISOString();
   const tables = [];
   for (const schema of ['fbo','fbs']) {
-    tables.push(await postingReport(schema,from,to,api,request,wait));
+    tables.push(await postingReport(schema,from,to,api,request,wait,deadline));
   }
   for (const offer of OFFERS.values()) returns.push(...await readReturns(offer,api));
   const summary=classifyOrders(tables,returns);
